@@ -49,6 +49,11 @@
 #include <linux/iio/consumer.h>
 #include <xiaomi-msm8937/mach.h>
 
+static bool batteryless_test;
+module_param(batteryless_test, bool, 0444);
+MODULE_PARM_DESC(batteryless_test,
+	"Preserve bootloader USB power settings on batteryless santoni");
+
 /* Mask/Bit helpers */
 #define _SMB_MASK(BITS, POS) \
 	((unsigned char)(((1 << (BITS)) - 1) << (POS)))
@@ -152,6 +157,7 @@ struct smbchg_chip {
 	bool				allow_hvdcp3_detection;
 	bool				restricted_charging;
 	bool				skip_usb_suspend_for_fake_battery;
+	bool				batteryless_mode;
 	bool				hvdcp_not_supported;
 	bool				otg_pinctrl;
 	u8				original_usbin_allowance;
@@ -386,6 +392,7 @@ enum wake_reason {
 #define BATTCHG_USER_EN_VOTER	"BATTCHG_USER_EN_VOTER"
 	/* battery charging disabled while loading battery profiles */
 #define BATTCHG_UNKNOWN_BATTERY_EN_VOTER "BATTCHG_UNKNOWN_BATTERY_EN_VOTER"
+#define BATTCHG_BATTERYLESS_VOTER "BATTCHG_BATTERYLESS_VOTER"
 
 /* hw_aicl_rerun_enable_indirect_voters */
 /* enabled via device tree */
@@ -1679,7 +1686,8 @@ static int smbchg_set_usb_current_max(struct smbchg_chip *chip,
 	 * if the battery is not present, do not allow the usb ICL to lower in
 	 * order to avoid browning out the device during a hotswap.
 	 */
-	if (!chip->batt_present && current_ma < chip->usb_max_current_ma) {
+	if (!chip->batteryless_mode && !chip->batt_present &&
+			current_ma < chip->usb_max_current_ma) {
 		pr_info_ratelimited("Ignoring usb current->%d, battery is absent\n",
 				current_ma);
 		return 0;
@@ -2606,6 +2614,18 @@ static int set_usb_current_limit_vote_cb(struct votable *votable,
 	if (!effective_id)
 		return 0;
 
+	/*
+	 * The bootloader already sustains the board from USB. Reprogramming
+	 * ICL during enumeration can select 100mA before the host is ready.
+	 * Keep that setting for this test, while still applying thermal votes.
+	 */
+	if (chip->batteryless_mode) {
+		icl_ma = get_client_vote_locked(votable, THERMAL_ICL_VOTER);
+		if (icl_ma < 0)
+			return 0;
+		effective_id = THERMAL_ICL_VOTER;
+	}
+
 	/* disable parallel charging if HVDCP is voting for 300mA */
 	if (strcmp(effective_id, HVDCP_ICL_VOTER) == 0)
 		smbchg_parallel_usb_disable(chip);
@@ -2700,6 +2720,13 @@ static int smbchg_system_temp_level_set(struct smbchg_chip *chip,
 					thermal_icl_ma);
 		if (rc < 0)
 			pr_err("Couldn't vote for DC thermal ICL rc=%d\n", rc);
+	}
+
+	/* An ignored enumeration vote can hide changes to the thermal vote. */
+	if (chip->batteryless_mode) {
+		rc = rerun_election(chip->usb_icl_votable);
+		if (rc < 0)
+			goto out;
 	}
 
 	if (prev_therm_lvl == chip->thermal_levels - 1) {
@@ -6865,12 +6892,14 @@ static int smbchg_hw_init(struct smbchg_chip *chip)
 	 *
 	 * If this is set, AICL will not rerun at 9V for HVDCPs
 	 */
-	rc = smbchg_masked_write(chip, chip->usb_chgpth_base + CMD_IL,
-			USE_REGISTER_FOR_CURRENT, 0);
-
-	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't set input limit cmd rc=%d\n", rc);
-		return rc;
+	if (!chip->batteryless_mode) {
+		rc = smbchg_masked_write(chip, chip->usb_chgpth_base + CMD_IL,
+				USE_REGISTER_FOR_CURRENT, 0);
+		if (rc < 0) {
+			dev_err(chip->dev,
+				"Couldn't set input limit cmd rc=%d\n", rc);
+			return rc;
+		}
 	}
 
 	/*
@@ -6894,10 +6923,17 @@ static int smbchg_hw_init(struct smbchg_chip *chip)
 	 * enable battery charging to make sure it hasn't been changed earlier
 	 * by the bootloader.
 	 */
-	rc = smbchg_charging_en(chip, true);
+	rc = smbchg_charging_en(chip, !chip->batteryless_mode);
 	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't enable battery charging=%d\n", rc);
+		dev_err(chip->dev, "Couldn't configure battery charging=%d\n", rc);
 		return rc;
+	}
+
+	if (chip->batteryless_mode) {
+		rc = vote(chip->battchg_suspend_votable,
+				BATTCHG_BATTERYLESS_VOTER, true, 0);
+		if (rc < 0)
+			return rc;
 	}
 
 	/*
@@ -7253,6 +7289,9 @@ static int smb_parse_dt(struct smbchg_chip *chip)
 	int rc = 0, ocp_thresh = -EINVAL;
 	struct device_node *node = chip->dev->of_node;
 	const char *dc_psy_type, *bpd;
+#if IS_ENABLED(CONFIG_MACH_XIAOMI_SANTONI)
+	u8 batt_status;
+#endif
 
 	if (!node) {
 		dev_err(chip->dev, "device tree info. missing\n");
@@ -7356,6 +7395,24 @@ static int smb_parse_dt(struct smbchg_chip *chip)
 					"qcom,force-aicl-rerun");
 	chip->skip_usb_suspend_for_fake_battery = of_property_read_bool(node,
 				"qcom,skip-usb-suspend-for-fake-battery");
+
+#if IS_ENABLED(CONFIG_MACH_XIAOMI_SANTONI)
+	if (batteryless_test &&
+			xiaomi_msm8937_mach_get() == XIAOMI_MSM8937_MACH_SANTONI) {
+		rc = smbchg_read(chip, &batt_status,
+				chip->bat_if_base + BAT_PRES_STATUS, 1);
+		if (rc < 0)
+			return rc;
+		if (!(batt_status & BAT_PRES_BIT)) {
+			chip->batteryless_mode = true;
+			chip->skip_usb_suspend_for_fake_battery = true;
+			chip->hvdcp_not_supported = true;
+			chip->parallel.avail = false;
+			dev_warn(chip->dev,
+				"Batteryless test: preserving bootloader USB ICL\n");
+		}
+	}
+#endif
 
 	/* parse the battery missing detection pin source */
 	rc = of_property_read_string(chip->pdev->dev.of_node,
